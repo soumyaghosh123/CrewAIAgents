@@ -1,16 +1,20 @@
-# Secrets - never commit
+# Secrets - never commit (copy .env.example to .env instead)
 .env
 .env.*
+!.env.example
 
-# Python / virtual environment
+# Python / virtual environment (recreate it from requirements.txt)
 .venv/
 __pycache__/
 *.pyc
 
 # Local tool state
 .crewai/
-.vscode/
+.vscode/*
+!.vscode/settings.json
 
-# Generated outputs (Jira ticket content, app screenshots)
-results/
-screenshots/
+# Generated outputs (Jira ticket content, app screenshots) - keep only the READMEs
+results/*
+!results/README.md
+screenshots/*
+!screenshots/README.md

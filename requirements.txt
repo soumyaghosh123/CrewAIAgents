@@ -1,0 +1,7 @@
+# Install into the project venv with:  uv pip install --python .venv -r requirements.txt
+crewai==1.15.44
+python-dotenv==1.2.4
+requests==2.34.2
+mcp==1.30.0
+playwright==1.65.2
+streamlit==1.67.0
