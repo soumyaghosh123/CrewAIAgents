@@ -1,0 +1,16 @@
+# Secrets - never commit
+.env
+.env.*
+
+# Python / virtual environment
+.venv/
+__pycache__/
+*.pyc
+
+# Local tool state
+.crewai/
+.vscode/
+
+# Generated outputs (Jira ticket content, app screenshots)
+results/
+screenshots/

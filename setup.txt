@@ -1,0 +1,70 @@
+CrewAI Project Setup (Windows, Python 3.14)
+===========================================
+Run these commands one by one in PowerShell (or the VS Code terminal).
+
+
+STEP 1 - Install uv (skip if "uv --version" already works)
+----------------------------------------------------------
+powershell -ExecutionPolicy Bypass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+Close and reopen the terminal, then check:
+uv --version
+
+
+STEP 2 - Create and open the new project folder
+-----------------------------------------------
+mkdir C:\AI_Course_Details\Agents\MyNewAgent
+cd C:\AI_Course_Details\Agents\MyNewAgent
+
+
+STEP 3 - Install Python 3.14 (uv downloads it if needed)
+--------------------------------------------------------
+uv python install 3.14
+
+
+STEP 4 - Create the virtual environment with Python 3.14
+--------------------------------------------------------
+uv venv .venv --python 3.14
+
+
+STEP 5 - Activate the virtual environment
+-----------------------------------------
+.\.venv\Scripts\Activate.ps1
+
+(If you get "running scripts is disabled", run this once, then retry:)
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+
+
+STEP 6 - Install CrewAI and python-dotenv
+-----------------------------------------
+IMPORTANT: use "uv pip", NOT plain "pip".
+A uv-created venv has no pip inside it, so plain "pip install" puts the
+package somewhere else and "import crewai" fails.
+
+uv pip install crewai python-dotenv
+
+
+STEP 7 - Verify the install
+---------------------------
+python -c "from crewai import Agent, Task, Crew, LLM; import crewai; print('crewai', crewai.__version__)"
+
+You should see something like:  crewai 1.15.44
+
+
+STEP 8 - Create a .env file for your API keys
+---------------------------------------------
+Create a file named .env in the project folder containing, for example:
+OPENAI_API_KEY=your-key-here
+
+
+STEP 9 - Select the interpreter in VS Code
+------------------------------------------
+Ctrl+Shift+P -> "Python: Select Interpreter" -> choose .venv\Scripts\python.exe
+(This removes the red underline under "import crewai".)
+
+
+TROUBLESHOOTING
+---------------
+- "No module named crewai"  -> venv not active or wrong interpreter selected.
+                               Re-run Step 5 and Step 9.
+- "No module named pip"     -> normal for uv venvs; use "uv pip install ...".
