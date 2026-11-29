@@ -12,3 +12,4 @@ Generated output is written here. The files are not committed (see `.gitignore`)
 | `test_04_test_cases.md` | test04 | Test cases table and coverage summary |
 | `test_04_playwright_scripts.md` | test04 | Playwright agent output: setup notes, script, not-automated list |
 | `test_04_playwright_tests.py` | test04 | The Playwright (pytest) script on its own |
+| `rca_data.csv` | `test_07_BugTriageAgent_RCAInvestigator_UI_JQL.py` | One row per triaged bug: root cause category, contributing factors, layer, testing gap, severity, priority, summary, next step... Re-running a triage replaces that bug's row. Also downloadable from the UI |

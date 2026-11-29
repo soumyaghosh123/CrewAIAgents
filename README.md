@@ -1,6 +1,6 @@
 # CrewAI QA Agents
 
-A set of [CrewAI](https://docs.crewai.com/) exercises for QA work. Each Python script builds a *crew*: one or more AI agents that run tasks one after another, each passing its result to the next. They range from a single test-case-writing agent to a 4-agent pipeline that turns a Jira ticket into a full test suite, and a 3-agent bug triage crew that works on whole JQL queries.
+A set of [CrewAI](https://docs.crewai.com/) exercises for QA work. Each Python script builds a *crew*: one or more AI agents that run tasks one after another, each passing its result to the next. They range from a single test-case-writing agent to a 4-agent pipeline that turns a Jira ticket into a full test suite, and a 3-agent bug triage crew that works on whole JQL queries, posts an RCA summary back to Jira and collects root-cause data for metrics.
 
 | Script | Agents | LLM | Input | Output |
 |---|---|---|---|---|
@@ -10,7 +10,7 @@ A set of [CrewAI](https://docs.crewai.com/) exercises for QA work. Each Python s
 | [test04_CrewAI_ConnectJIRAMCP.py](test04_CrewAI_ConnectJIRAMCP.py) | 4 | DeepSeek | A Jira ticket | Requirements, test plan, test cases, Playwright scripts |
 | [app_test_04_ui.py](app_test_04_ui.py) | – | – | UI for test04: type any ticket ID | Same, in the browser |
 | [test_05_BugTriageAgent_RCAInvestigator.py](test_05_BugTriageAgent_RCAInvestigator.py) | 3 | Groq | One Jira bug ID (web page) | Triage verdict, root cause analysis, test strategy |
-| [test_07_BugTriageAgent_RCAInvestigator_UI_JQL.py](test_07_BugTriageAgent_RCAInvestigator_UI_JQL.py) | 3 | DeepSeek | A JQL query or several Jira IDs (web page) | Ticket table with a triage report link per bug |
+| [test_07_BugTriageAgent_RCAInvestigator_UI_JQL.py](test_07_BugTriageAgent_RCAInvestigator_UI_JQL.py) | 3 | DeepSeek | A JQL query or several Jira IDs (web page) | Ticket table with a triage report per bug, RCA summary posted to Jira, root-cause data in `results/rca_data.csv` |
 
 ---
 
@@ -33,7 +33,7 @@ copy .env.example .env
 | Setting group | Used by | Where to get it |
 |---|---|---|
 | `DEEPSEEK_*` | test04, app_test_04_ui, test_07 | https://platform.deepseek.com/api_keys |
-| `JIRA_*` | test04, app_test_04_ui, test_05, test_07 | API token: https://id.atlassian.com/manage-profile/security/api-tokens |
+| `JIRA_*` | test04, app_test_04_ui, test_05, test_07 | API token: https://id.atlassian.com/manage-profile/security/api-tokens (test_07's **Post RCA to Jira** also needs permission to comment) |
 | `GROQ_*` | test_01, test_03, test_05 | Free key: https://console.groq.com/keys |
 | `TRIAGE_UI_PORT`, `TRIAGE_MAX_ISSUES` | test_05, test_07 (optional) | Web page port (default `8000`) and the most tickets one search shows (default `50`, test_07 only) |
 | `APP_*`, `HEADLESS` | test_03 | Your app's login page (the example uses a public practice site) |
@@ -153,7 +153,7 @@ A run takes about 3–10 minutes: the later agents write long documents, and the
 
 ## test_05 and test_07: bug triage crew (3 agents)
 
-Both scripts run the same three specialist agents on Jira bugs and serve a small web page (Python standard library only, no Streamlit). They differ in how many tickets you can give them and which LLM they use.
+Both scripts run the same three specialist agents on Jira bugs and serve a small web page (Python standard library only, no Streamlit). They differ in how many tickets you can give them and which LLM they use. test_07 adds a fourth task (RCA classification, run by agent 2) and can post an RCA summary back to Jira.
 
 | # | Agent | Gets | What it produces |
 |---|---|---|---|
@@ -161,7 +161,7 @@ Both scripts run the same three specialist agents on Jira bugs and serve a small
 | 2 | **Root Cause Investigator** | The ticket + agent 1's verdict | What differs between the working and failing case, a main hypothesis with a confidence % plus two alternatives, which layer is at fault (and which is cleared), ordered investigation steps, blast radius, what it couldn't determine |
 | 3 | **Test Strategy Advisor** | The ticket + agents 1 and 2 | The test that should have caught the bug, a verification test, a 3–5 case regression set, boundary and edge cases, Playwright TypeScript code, exit criteria |
 
-**How the ticket reaches the agents:** the ticket is fetched with plain Python (Jira REST API v2, so the description arrives as plain text), turned into a text bug report, and passed in with `crew.kickoff(inputs={"bug_report": ...})`. Every task description contains `{bug_report}`, so all three agents see the original ticket. `context=[...]` only adds the *earlier agents' answers*, not the ticket itself.
+**How the ticket reaches the agents:** the ticket is fetched with plain Python (Jira REST API v2, so the description arrives as plain text; test_05 reads one issue, test_07 runs a JQL search), turned into a text bug report, and passed in with `crew.kickoff(inputs={"bug_report": ...})`. Every task description contains `{bug_report}`, so all three agents see the original ticket. `context=[...]` only adds the *earlier agents' answers*, not the ticket itself.
 
 ### test_05_BugTriageAgent_RCAInvestigator.py: one ticket (Groq)
 
@@ -185,17 +185,21 @@ edit box ──► to_jql() ──► search_jira() ──► Jira /rest/api/2/s
                                │  Run triage / Triage selected
                                ▼
               TRIAGE_QUEUE ──► triage_worker() ──► crew.kickoff()   (one ticket at a time)
-                               │
+                               │        agents 1-3, then the RCA classification
+                               ├──► results/rca_data.csv   (one row per bug)
                                ▼
-              "View triage ↗" link ──► report page with Copy report
+              "View triage ↗" link ──► report page: full report + Copy report
+                               │  Post RCA to Jira  (you click it)
+                               ▼
+              Jira /rest/api/2/issue/{key}/comment   (RCA summary table only)
 ```
 
 - **Input:** one edit box takes either JQL (`project = KAN AND issuetype = Bug ORDER BY created DESC`) or Jira IDs separated by commas or spaces (`KAN-31, KAN-35`). IDs become `key in (...)` automatically; IDs that don't exist are listed under the table.
-- **Table**, styled like Jira's list view: checkbox, Work (bug icon, key linking to Jira, summary), Assignee, Reporter, priority icon, and a **Bug triage** column. Keys of resolved tickets are crossed out.
-- **Triage:** click **Run triage** on a row, or tick rows and click **Triage selected (n)**. The cell moves from *Queued* to *Running 1m 05s* to **View triage ↗**. Use ↻ to run it again, or **Retry** if it failed (hover to see the error).
-- **Report page:** opens in a new tab with **Copy report** and, underneath, the Jira ticket exactly as the agents received it.
-- **Post RCA to Jira:** a button in the table and on the report page adds **the RCA summary** to the ticket as a comment: a short table with the one-line summary, root cause category, suspected location, layer, testing gap, severity/priority, confidence, next step and blast radius. The **detailed RCA stays on the report page** (the View triage link), along with the triage verdict and test strategy. It posts once per triage; afterwards the button becomes **✓ In Jira**, linking to the comment. Nothing is posted automatically. Your Jira account needs permission to comment on the ticket.
-- **RCA classification (test_07 only):** a 4th step, run by the Root Cause Investigator, turns the analysis into one data point per bug using a **fixed list of values** (enforced by the `RCAClassification` Pydantic model), so results can be counted later:
+- **Table**, styled like Jira's list view: checkbox, Work (bug icon, key linking to Jira, summary), Assignee, Reporter, priority icon, **Root cause** (a coloured category chip once triaged) and **Bug triage**. Keys of resolved tickets are crossed out. **Download RCA data (CSV)** sits above the table.
+- **Triage:** click **Run triage** on a row, or tick rows and click **Triage selected (n)**. The cell moves from *Queued* to *Running 1m 05s* to **View triage ↗** · **Post RCA to Jira**. Use ↻ to run it again, or **Retry** if it failed (hover to see the error).
+- **Report page:** opens in a new tab with the full report (triage verdict, **detailed RCA**, test strategy, RCA classification), **Copy report**, **Post RCA to Jira** and, underneath, the Jira ticket exactly as the agents received it.
+- **Post RCA to Jira:** a button in the table and on the report page adds **the RCA summary** to the ticket as a comment: a short table with the one-line summary, root cause category, suspected location, layer, testing gap, severity/priority, confidence, next step and blast radius. The **detailed RCA stays on the report page** (the View triage link), along with the triage verdict and test strategy. It posts once per triage (double clicks are ignored); afterwards the button becomes **✓ In Jira**, linking to the comment. Nothing is posted automatically. If the classification could not be read, the button explains that instead of posting. Your Jira account needs permission to comment on the ticket.
+- **RCA classification (test_07 only):** a 4th step, run by the Root Cause Investigator, turns the analysis into one data point per bug using a **fixed list of values**, so results can be counted later. The agent replies with JSON and the app checks it against the `RCAClassification` Pydantic model (case-insensitive; anything outside the lists is rejected). It is not passed to CrewAI as `output_pydantic`, because DeepSeek rejects the `response_format=json_schema` that would send:
 
   | Field | Allowed values |
   |---|---|
@@ -206,9 +210,9 @@ edit box ──► to_jql() ──► search_jira() ──► Jira /rest/api/2/s
   | Testing gap / Should have been caught at | Yes or No / Unit · API / Integration · E2E / UI · Manual / Exploratory · Not applicable |
   | Also (free text) | One-line summary, sub-category, suspected location, next step, blast radius, component, severity, priority, confidence (High/Medium/Low), root cause confirmed (Yes/No) |
 
-  The table shows the category as a coloured **Root cause** chip. Each result is saved to `results/rca_data.csv`, one row per bug (re-running a triage replaces that bug's row). Use **Download RCA data (CSV)** to get it for Excel or a dashboard. Close the file in Excel before triaging, or the row can't be saved.
-- Jira is called once per search, using its newer `/rest/api/2/search/jql` endpoint (Atlassian retired the old `/search`). A triage reuses the bug text saved during the search instead of calling Jira again.
-- Reports are kept in memory: restarting the server clears them and their links stop working. One crew runs at a time, so each ticket takes a few minutes.
+  The table shows the category as a coloured **Root cause** chip. Each result is saved to `results/rca_data.csv`, one row per bug (re-running a triage replaces that bug's row). Use **Download RCA data (CSV)** to get it for Excel or a dashboard. Close the file in Excel before triaging, or the row can't be saved. If the agent's JSON can't be read, the triage still finishes; that bug just gets no chip, CSV row or Jira summary.
+- Jira is read once per search, using its newer `/rest/api/2/search/jql` endpoint (Atlassian retired the old `/search`). A triage reuses the bug text saved during the search instead of calling Jira again. Jira is written to only when you click **Post RCA to Jira**.
+- Reports are kept in memory: restarting the server clears them and their links stop working (`results/rca_data.csv` is kept). One crew runs at a time, so each ticket takes a few minutes.
 
 ---
 
@@ -222,7 +226,7 @@ edit box ──► to_jql() ──► search_jira() ──► Jira /rest/api/2/s
 | [.env.example](.env.example) | Template for `.env`: copy it and fill in your own values |
 | [requirements.txt](requirements.txt) | Python packages, with the versions this was built on |
 | `setup.ps1`, `setup.bat`, `setup.txt` | Create the `.venv` and install the packages |
-| [results/](results/README.md) | Generated output (not committed) |
+| [results/](results/README.md) | Generated output (not committed), including test_07's `rca_data.csv` |
 | [screenshots/](screenshots/README.md) | Login screenshots from test_03 (not committed) |
 
 ---
@@ -237,6 +241,9 @@ edit box ──► to_jql() ──► search_jira() ──► Jira /rest/api/2/s
 | Jira 401/403/404 | Check `JIRA_EMAIL`, `JIRA_API_TOKEN`, the ticket ID and that your account can see the ticket |
 | test_07 shows `Error in JQL Query: ...` | The text was sent to Jira as JQL and Jira rejected it. Fix the query, or enter plain IDs such as `KAN-31, KAN-35` |
 | test_07 report link says *not ready (or the server was restarted)* | Reports live in memory. Run the triage again after a restart |
+| `This response_format type is unavailable now` (DeepSeek) | A task uses `output_pydantic` / `output_json`, which DeepSeek doesn't support. test_07 no longer does: restart the server if it was started before that change |
+| test_07 **Post RCA to Jira** says *no RCA summary* | The classification step's answer couldn't be read for that run. Run the triage again (↻) |
+| Report says *Not saved to results/rca_data.csv: ... Permission denied* | The CSV is open in Excel. Close it, then re-run the triage |
 | `OSError: [WinError 10048]` when starting test_05/test_07 | Port 8000 is in use (maybe the other script is still running). Stop it, or set `TRIAGE_UI_PORT` in `.env` |
 | `Executable doesn't exist ... ms-playwright` | Run `.\.venv\Scripts\playwright install chromium` |
 | `LOGIN ERROR: ... Timeout ... waiting for locator` | A `*_SELECTOR` in `.env` doesn't match the page. Inspect the field and check the screenshot |
