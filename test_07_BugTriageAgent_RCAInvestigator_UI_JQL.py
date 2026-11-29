@@ -469,11 +469,100 @@ Deliver:
 
 
 # ---------------------------------------------------------------------------
+# Task 4: RCA Classification (a fixed-vocabulary data point per bug)
+#   The values below are a closed list on purpose: every bug gets the same
+#   words, so the results can be counted and charted later (results/rca_data.csv).
+# ---------------------------------------------------------------------------
+import json
+from typing import List, Literal, get_args, get_origin
+from pydantic import BaseModel, Field
+
+RootCause = Literal["Code defect", "Requirement gap", "Design flaw", "Configuration / Environment",
+                    "Data issue", "Third-party / Integration", "Infrastructure / Deployment", "Undetermined"]
+Factor = Literal["Code defect", "Requirement gap", "Design flaw", "Configuration / Environment",
+                 "Data issue", "Third-party / Integration", "Infrastructure / Deployment",
+                 "Testing gap", "Code review gap", "Process / Communication gap"]
+
+
+class RCAClassification(BaseModel):
+    root_cause_category: RootCause = Field(description="The ONE category of the primary root cause")
+    sub_category: str = Field(description="3-6 words naming the specific cause, e.g. 'Case-sensitive search comparison'")
+    rca_summary: str = Field(description="One sentence: what broke, where, and why")
+    suspected_location: str = Field(description="Where the fault most likely is: function, file, query or config, short")
+    next_step: str = Field(description="The single fastest check that confirms or rules out the primary hypothesis")
+    blast_radius: str = Field(description="Other features likely affected by the same cause, short; 'None identified' if none")
+    contributing_factors: List[Factor] = Field(description="Other factors that let the bug happen or escape; may be empty")
+    injected_phase: Literal["Requirements", "Design", "Development", "Deployment / Release",
+                            "Operations", "Unknown"] = Field(description="Phase where the defect was introduced")
+    layer: Literal["Frontend", "Backend / API", "Database", "Infrastructure", "Third-party", "Unknown"]
+    component: str = Field(description="Affected component or module, short")
+    testing_gap: bool = Field(description="True if a reasonable test should have caught this before release")
+    should_have_been_caught_at: Literal["Unit", "API / Integration", "E2E / UI",
+                                        "Manual / Exploratory", "Not applicable"]
+    severity: str = Field(description="Severity from the triage verdict, e.g. 'S2'")
+    priority: str = Field(description="Priority from the triage verdict, e.g. 'P1'")
+    confidence: Literal["High", "Medium", "Low"]
+    root_cause_confirmed: bool = Field(description="True only if the evidence proves the cause; False while it is still a hypothesis awaiting its kill test")
+
+
+def _classification_template():
+    """A JSON example of RCAClassification for the prompt, built from the model so
+    the allowed values in the prompt can never drift from the ones validated."""
+    template = {}
+    for name, field in RCAClassification.model_fields.items():
+        ann = field.annotation
+        options = get_args(get_args(ann)[0]) if get_origin(ann) in (list, List) else get_args(ann)
+        if options:
+            template[name] = (["zero or more of: " + " | ".join(options)] if get_origin(ann) in (list, List)
+                              else " | ".join(options))
+        elif ann is bool:
+            template[name] = "true | false"
+        else:
+            template[name] = field.description or "text"
+    return template
+
+
+classification_task = Task(
+    description="""Classify this bug's root cause as one data point for defect metrics.
+Read the triage verdict, the root cause analysis and the test strategy from the previous
+tasks. Do not re-investigate; summarise what they concluded.
+
+{bug_report}
+
+Rules:
+- root_cause_category comes from the PRIMARY hypothesis:
+  Code defect = the implementation does not do what was intended (logic, missing check, wrong comparison).
+  Requirement gap = the behaviour was never specified, or was specified ambiguously or wrongly.
+  Design flaw = built as specified, but the design itself cannot work correctly.
+  Configuration / Environment = a setting, flag or environment difference, not code.
+  Data issue = bad, missing or migrated data.
+  Third-party / Integration = an external service, SDK or contract between systems.
+  Infrastructure / Deployment = build, release, scaling, network or hosting.
+  Undetermined = the analysis did not converge on a cause.
+- contributing_factors: add "Testing gap" when the test strategy names a missing test that
+  would have caught this; add "Requirement gap" when the expected behaviour is unstated even if
+  the main cause is code. Never repeat the root_cause_category here.
+- root_cause_confirmed is False when the primary hypothesis still awaits its kill test.
+- severity and priority are copied from the triage verdict.
+- suspected_location, next_step and blast_radius summarise the root cause analysis's primary
+  hypothesis, its kill test and its blast radius in one short line each. Developers read these
+  in Jira without the full analysis, so be concrete.""",
+    # No output_pydantic here: CrewAI would send response_format=json_schema, which
+    # DeepSeek rejects ("This response_format type is unavailable now"). The agent
+    # writes plain JSON instead and the UI validates it against RCAClassification.
+    expected_output="Only this JSON object, no other text, using exactly one allowed value "
+                    "where a list of options is shown:\n" + json.dumps(_classification_template(), indent=2),
+    agent=root_cause_agent,
+    context=[triage_task, root_cause_task, test_task],
+)
+
+
+# ---------------------------------------------------------------------------
 # Step 3 + 4 - Assemble the Crew and kick it off
 # ---------------------------------------------------------------------------
 crew = Crew(
     agents=[bug_analyst, root_cause_agent, test_recommender],
-    tasks=[triage_task, root_cause_task, test_task],
+    tasks=[triage_task, root_cause_task, test_task, classification_task],
     process=Process.sequential,
     verbose=True,
 )
@@ -491,6 +580,7 @@ import queue
 import re
 import threading
 import time
+import csv
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -498,6 +588,7 @@ LABELS = [
     "AGENT 1 - Senior Bug Triage Analyst (Severity / Priority / Category)",
     "AGENT 2 - Root Cause Investigator (Why it broke, and where)",
     "AGENT 3 - Test Strategy Advisor (How we prove it is fixed)",
+    "RCA CLASSIFICATION - one data point for defect metrics",
 ]
 MAX_ISSUES = int(os.getenv("TRIAGE_MAX_ISSUES", "50"))   # cap on rows one search returns
 SEARCH_FIELDS = ["summary", "issuetype", "status", "reporter", "assignee", "priority",
@@ -505,7 +596,8 @@ SEARCH_FIELDS = ["summary", "issuetype", "status", "reporter", "assignee", "prio
 KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+")
 
 ISSUES = {}          # key -> {"summary", "url", "bug_report"} from the latest searches
-JOBS = {}            # job_id -> {"key", "status", "bug_report", "report", "error", "started", "finished"}
+JOBS = {}            # job_id -> {"key", "status", "bug_report", "sections", "report", "error",
+                     #            "started", "finished", "comment_url", "posting"}
 LATEST = {}          # key -> job_id of that ticket's most recent triage
 STATE_LOCK = threading.Lock()
 TRIAGE_QUEUE = queue.Queue()   # one worker runs the crew, one ticket at a time
@@ -573,12 +665,204 @@ def to_row(issue, base_url):
     }
 
 
+# ---- Posting the triage back to Jira as a comment ---------------------------
+JIRA_COMMENT_LIMIT = 32000     # Jira rejects comment bodies over 32,767 characters
+CODE_LANGS = {"ts": "javascript", "typescript": "javascript", "js": "javascript",
+              "javascript": "javascript", "py": "python", "python": "python", "java": "java",
+              "sql": "sql", "json": "json", "xml": "xml", "html": "html", "bash": "bash",
+              "sh": "bash", "shell": "bash", "powershell": "bash", "yaml": "yaml"}
+
+
+def md_inline(text):
+    """Markdown inline formatting -> Jira wiki markup (bold, italics, code, links)."""
+    text = text.replace("{", r"\{")                                    # {x} is a Jira macro
+    text = re.sub(r"`([^`]+)`", lambda m: "{{" + m.group(1) + "}}", text)
+    text = re.sub(r"\*\*(.+?)\*\*", "\x00\\1\x00", text)                # protect **bold**
+    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"_\1_", text)   # *italic*
+    text = text.replace("\x00", "*")
+    return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"[\1|\2]", text)
+
+
+def md_to_jira(md):
+    """Convert the agents' Markdown to Jira wiki markup, so the comment shows real
+    headings, lists, tables and code blocks instead of raw ## and ** symbols."""
+    out, in_code = [], False
+    for line in md.splitlines():
+        fence = re.match(r"\s*```\s*([\w+-]*)", line)
+        if fence:
+            if in_code:
+                out.append("{code}")
+            else:
+                lang = CODE_LANGS.get(fence.group(1).lower())
+                out.append("{code:" + lang + "}" if lang else "{code}")
+            in_code = not in_code
+            continue
+        if in_code:
+            out.append(line)
+            continue
+        stripped = line.strip()
+        if (out and out[-1].startswith("|") and not out[-1].startswith("||")
+                and re.fullmatch(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?", stripped)):
+            # table separator: turn the row above into a header row
+            cells = [c.strip() for c in out[-1].strip("|").split("|")]
+            out[-1] = "||" + "||".join(cells) + "||"
+            continue
+        if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
+            out.append("----")
+            continue
+        m = re.match(r"(#{1,6})\s+(.*)", stripped)
+        if m:
+            out.append(f"h{max(3, len(m.group(1)))}. {md_inline(m.group(2))}")
+            continue
+        m = re.match(r"(\s*)([-*+]|\d+[.)])\s+(.*)", line)
+        if m:
+            depth = len(m.group(1).replace("\t", "  ")) // 2 + 1
+            mark = "#" if m.group(2)[0].isdigit() else "*"
+            out.append(f"{mark * depth} {md_inline(m.group(3))}")
+            continue
+        if stripped.startswith(">"):
+            out.append("bq. " + md_inline(stripped.lstrip("> ")))
+            continue
+        if stripped.startswith("|"):
+            out.append("|" + "|".join(md_inline(c.strip()) for c in stripped.strip("|").split("|")) + "|")
+            continue
+        out.append(md_inline(line))
+    if in_code:
+        out.append("{code}")
+    return "\n".join(out)
+
+
+def build_comment(job):
+    """The Jira comment: the RCA summary only (the classification fields as a table).
+    The detailed root cause analysis stays on the report page in the triage UI."""
+    c = job.get("classification")
+    if not c:
+        raise ValueError("This triage has no RCA summary (the classification step could not be read). "
+                         "Run the triage again to post it.")
+    when = time.strftime("%d %b %Y %H:%M", time.localtime(job["finished"]))
+    table = "\n".join(f"||{label}|{md_inline(class_value(c, field))}|" for label, field in CLASS_ROWS)
+    parts = [f"h3. RCA summary: {job['key']}", table,
+             f"_Summarised by the CrewAI bug triage crew on {when}. The detailed analysis is in the "
+             f"triage report. Review before acting on it._"]
+    body = "\n\n".join(parts)
+    if len(body) > JIRA_COMMENT_LIMIT:
+        body = body[:JIRA_COMMENT_LIMIT] + "\n\n_(Cut to fit Jira's comment size limit. The full analysis is in the triage UI.)_"
+    return body
+
+
+def post_jira_comment(key, body):
+    """Add a comment to a Jira issue (REST API v2, wiki markup). Returns its URL."""
+    base_url = os.getenv("JIRA_BASE_URL", "").rstrip("/")
+    email = os.getenv("JIRA_EMAIL")
+    token = os.getenv("JIRA_API_TOKEN") or os.getenv("JIRA_TOKEN")
+    if not (base_url and email and token):
+        raise ValueError("Set JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN in .env")
+    r = requests.post(f"{base_url}/rest/api/2/issue/{key}/comment", json={"body": body},
+                      auth=(email, token), headers={"Accept": "application/json"}, timeout=30)
+    if r.status_code == 401:
+        raise ValueError("Jira rejected the credentials. Check JIRA_EMAIL and JIRA_API_TOKEN")
+    if r.status_code in (403, 404):
+        raise ValueError(f"Jira refused: your account cannot comment on {key} (or it no longer exists)")
+    if r.status_code == 400:
+        data = r.json()
+        msgs = data.get("errorMessages") or list((data.get("errors") or {}).values())
+        raise ValueError(" ".join(msgs) or "Jira rejected the comment")
+    r.raise_for_status()
+    return f"{base_url}/browse/{key}?focusedCommentId={r.json()['id']}"
+
+
+# ---- RCA classification: report section + one CSV row per bug -------------
+RCA_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "rca_data.csv")
+RCA_FIELDS = ["triaged_at", "key", "ticket_summary", "jira_priority", "root_cause_category",
+              "sub_category", "contributing_factors", "injected_phase", "layer", "component",
+              "testing_gap", "should_have_been_caught_at", "severity", "priority", "confidence",
+              "root_cause_confirmed", "rca_summary", "suspected_location", "next_step",
+              "blast_radius", "url"]
+CSV_LOCK = threading.Lock()
+CLASS_ROWS = [("Summary", "rca_summary"), ("Root cause category", "root_cause_category"),
+              ("Sub-category", "sub_category"), ("Suspected location", "suspected_location"),
+              ("Layer", "layer"), ("Component", "component"), ("Introduced in", "injected_phase"),
+              ("Contributing factors", "contributing_factors"), ("Testing gap", "testing_gap"),
+              ("Should have been caught at", "should_have_been_caught_at"),
+              ("Severity / Priority", "sev_pri"), ("Confidence", "confidence"),
+              ("Root cause confirmed", "root_cause_confirmed"), ("Next step", "next_step"),
+              ("Blast radius", "blast_radius")]
+
+
+def get_classification(task_output):
+    """The structured classification as a dict, or None if the LLM's answer
+    could not be read as one (the raw text is still shown in the report)."""
+    if getattr(task_output, "pydantic", None) is not None:
+        return task_output.pydantic.model_dump()
+    raw = task_output.raw or ""
+    start, end = raw.find("{"), raw.rfind("}")          # tolerate ```json fences or text around it
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start:end + 1])
+    except ValueError:
+        return None
+    # Match allowed values case-insensitively ("code defect" -> "Code defect")
+    for name, field in RCAClassification.model_fields.items():
+        ann = field.annotation
+        is_list = get_origin(ann) in (list, List)
+        options = get_args(get_args(ann)[0]) if is_list else get_args(ann)
+        if not options or name not in data:
+            continue
+        lookup = {o.lower(): o for o in options}
+        fix = lambda v: lookup.get(str(v).strip().lower(), v)
+        data[name] = [fix(v) for v in data[name]] if is_list and isinstance(data[name], list) else fix(data[name])
+    try:
+        return RCAClassification.model_validate(data).model_dump()
+    except Exception:
+        return None
+
+
+def class_value(c, field):
+    if field == "sev_pri":
+        return f"{c['severity']} / {c['priority']}"
+    v = c[field]
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    if isinstance(v, list):
+        return ", ".join(v) or "None"
+    return str(v)
+
+
+def format_classification(c):
+    """Markdown list for the report (and, converted, for the Jira comment)."""
+    return "\n".join(f"- **{label}:** {class_value(c, field)}" for label, field in CLASS_ROWS)
+
+
+def save_classification(job, c):
+    """Upsert this ticket's row in results/rca_data.csv: one row per bug, latest triage wins."""
+    info = ISSUES.get(job["key"], {})
+    row = {"triaged_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(job["finished"])),
+           "key": job["key"], "ticket_summary": info.get("summary", ""),
+           "jira_priority": info.get("priority", ""), "url": info.get("url", "")}
+    row.update({k: ("; ".join(v) if isinstance(v, list) else v) for k, v in c.items()})
+    with CSV_LOCK:
+        os.makedirs(os.path.dirname(RCA_CSV), exist_ok=True)
+        rows = []
+        if os.path.exists(RCA_CSV):
+            with open(RCA_CSV, newline="", encoding="utf-8-sig") as f:
+                rows = [r for r in csv.DictReader(f) if r.get("key") != job["key"]]
+        rows.append(row)
+        with open(RCA_CSV, "w", newline="", encoding="utf-8-sig") as f:   # BOM so Excel reads UTF-8
+            w = csv.DictWriter(f, fieldnames=RCA_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+
+
 def job_view(job_id):
     job = JOBS[job_id]
     start = job.get("started")
     end = job.get("finished") or time.time()
     return {"job_id": job_id, "status": job["status"], "error": job.get("error"),
-            "elapsed": round(end - start) if start else 0}
+            "elapsed": round(end - start) if start else 0,
+            "comment_url": job.get("comment_url"),
+            "category": (job.get("classification") or {}).get("root_cause_category"),
+            "sub_category": (job.get("classification") or {}).get("sub_category")}
 
 
 def triage_worker():
@@ -588,9 +872,22 @@ def triage_worker():
         job["status"], job["started"] = "running", time.time()
         try:
             result = crew.kickoff(inputs={"bug_report": job["bug_report"]})
+            outputs = result.tasks_output
+            job["sections"] = [(label, out.raw) for label, out in zip(LABELS, outputs)]
+            job["finished"] = time.time()
+            if len(outputs) == len(LABELS):
+                c = get_classification(outputs[-1])
+                if c:
+                    job["classification"] = c
+                    job["sections"][-1] = (LABELS[-1], format_classification(c))
+                    try:
+                        save_classification(job, c)
+                    except OSError as e:      # e.g. the CSV is open in Excel
+                        job["sections"][-1] = (LABELS[-1], job["sections"][-1][1]
+                                               + f"\n\n(Not saved to results/rca_data.csv: {e})")
             parts = [f"FINAL TRIAGE REPORT - {job['key']}", "=" * 70]
-            for label, task_output in zip(LABELS, result.tasks_output):
-                parts += ["", "#" * 70, f"# {label}", "#" * 70, "", task_output.raw]
+            for label, raw in job["sections"]:
+                parts += ["", "#" * 70, f"# {label}", "#" * 70, "", raw]
             job["report"], job["status"] = "\n".join(parts), "done"
         except Exception as e:
             job["status"], job["error"] = "error", f"{type(e).__name__}: {e}"
@@ -622,7 +919,9 @@ PAGE = r"""<!doctype html>
   th { background:#f7f8f9; font-weight:600; color:#44546f; height:44px; border-top:1px solid var(--line); }
   th + th, td + td { border-left:1px solid var(--line); }
   tr:hover td { background:#f7f8f9; }
-  col.c-chk { width:44px } col.c-asg, col.c-rep { width:19% } col.c-pri { width:56px } col.c-tri { width:190px }
+  col.c-chk { width:44px } col.c-asg, col.c-rep { width:19% } col.c-pri { width:56px } col.c-rc { width:170px } col.c-tri { width:270px }
+  .chip { display:inline-block; padding:2px 8px; border-radius:3px; font-size:12px; font-weight:600; }
+  .csv { margin-left:auto; color:var(--link); text-decoration:none; font-size:13px; }
   .work { display:flex; align-items:center; gap:10px; overflow:hidden; }
   .work a { color:var(--link); text-decoration:none; flex:none; }
   .work a:hover { text-decoration:underline; }
@@ -638,6 +937,8 @@ PAGE = r"""<!doctype html>
   .tri a:hover { text-decoration:underline; }
   .tri .link { background:none; border:none; padding:0; color:var(--link); cursor:pointer; }
   .tri .rerun { margin-left:8px; color:var(--muted); }
+  .tri .jira, .tri .posted { margin-left:12px; }
+  .tri a.posted { color:#1f845a; font-weight:500; }
   .tri .fail { color:#c9372c; }
   .spin { display:inline-block; width:10px; height:10px; margin-right:6px; border:2px solid #b3b9c4;
           border-top-color:#0c66e4; border-radius:50%; animation:s 0.8s linear infinite; vertical-align:-1px; }
@@ -650,13 +951,14 @@ PAGE = r"""<!doctype html>
     placeholder="JQL: project = KAN AND issuetype = Bug ORDER BY created DESC   or IDs: KAN-31, KAN-35">
   <button class="primary" id="go">Search</button>
   <button type="button" id="tsel" disabled>Triage selected</button>
+  <a class="csv" href="/rca-data.csv" title="One row per triaged bug: category, layer, testing gap...">Download RCA data (CSV)</a>
 </form>
 <div id="msg"></div>
 <table>
-  <colgroup><col class="c-chk"><col><col class="c-asg"><col class="c-rep"><col class="c-pri"><col class="c-tri"></colgroup>
+  <colgroup><col class="c-chk"><col><col class="c-asg"><col class="c-rep"><col class="c-pri"><col class="c-rc"><col class="c-tri"></colgroup>
   <thead><tr><th><input type="checkbox" id="all"></th><th>Work</th><th>Assignee</th>
-    <th>Reporter</th><th title="Priority">P</th><th>Bug triage</th></tr></thead>
-  <tbody id="rows"><tr><td class="empty" colspan="6">Enter a JQL query or Jira IDs and press Search.</td></tr></tbody>
+    <th>Reporter</th><th title="Priority">P</th><th>Root cause</th><th>Bug triage</th></tr></thead>
+  <tbody id="rows"><tr><td class="empty" colspan="7">Enter a JQL query or Jira IDs and press Search.</td></tr></tbody>
 </table>
 <script>
 const $ = id => document.getElementById(id);
@@ -688,6 +990,9 @@ function triageCell(key) {
   if (j.status === "queued") return `<span class="muted">Queued&hellip;</span>`;
   if (j.status === "running") return `<span><span class="spin"></span>Running ${mmss(j.elapsed)}</span>`;
   if (j.status === "done") return `<a href="/report/${j.job_id}" target="_blank">View triage &#8599;</a>` +
+    (j.comment_url
+      ? `<a class="posted" href="${esc(j.comment_url)}" target="_blank" title="Open the comment in Jira">&#10003; In Jira</a>`
+      : `<button class="link jira" title="Add the RCA summary to ${key} as a Jira comment (the detailed analysis stays in the report)" onclick="postJira('${j.job_id}', this)">Post RCA to Jira</button>`) +
     `<button class="link rerun" title="Run the triage again" onclick="triage(['${key}'])">&#8635;</button>`;
   return `<span class="fail" title="${esc(j.error)}">Failed</span>` +
     `<button class="link rerun" title="${esc(j.error)}" onclick="triage(['${key}'])">Retry</button>`;
@@ -701,11 +1006,27 @@ function render() {
         title="${esc(r.status)}">${r.key}</a><span title="${esc(r.summary)}">${esc(r.summary)}</span></div></td>
     <td>${avatar(r.assignee)}</td><td>${avatar(r.reporter)}</td>
     <td class="pri" title="${esc(r.priority)}">${PRI[(r.priority || "").toLowerCase()] || esc(r.priority)}</td>
+    <td id="c-${r.key}">${rcCell(r.key)}</td>
     <td class="tri" id="t-${r.key}">${triageCell(r.key)}</td></tr>`).join("");
   document.querySelectorAll(".sel").forEach(c => c.onchange = updateSel);
   $("all").checked = false; updateSel();
 }
-function refreshTriage() { rows.forEach(r => { const td = $("t-" + r.key); if (td) td.innerHTML = triageCell(r.key); }); }
+function refreshTriage() {
+  rows.forEach(r => {
+    const td = $("t-" + r.key); if (td) td.innerHTML = triageCell(r.key);
+    const rc = $("c-" + r.key); if (rc) rc.innerHTML = rcCell(r.key);
+  });
+}
+const RC_COLORS = {"Code defect": ["#ffeceb", "#ae2e24"], "Requirement gap": ["#fff7d6", "#7f5f01"],
+  "Design flaw": ["#f3f0ff", "#5e4db2"], "Configuration / Environment": ["#e9f2ff", "#0055cc"],
+  "Data issue": ["#e7f9ff", "#206a83"], "Third-party / Integration": ["#fff3eb", "#a54800"],
+  "Infrastructure / Deployment": ["#f1f2f4", "#44546f"], "Undetermined": ["#f1f2f4", "#626f86"]};
+function rcCell(key) {
+  const j = jobs[key];
+  if (!j || !j.category) return `<span class="muted">&mdash;</span>`;
+  const [bg, fg] = RC_COLORS[j.category] || ["#f1f2f4", "#44546f"];
+  return `<span class="chip" style="background:${bg};color:${fg}" title="${esc(j.sub_category)}">${esc(j.category)}</span>`;
+}
 function updateSel() {
   const n = document.querySelectorAll(".sel:checked").length;
   $("tsel").disabled = !n; $("tsel").textContent = n ? `Triage selected (${n})` : "Triage selected";
@@ -722,7 +1043,7 @@ $("f").onsubmit = async e => {
     const r = await (await fetch("/api/search", {method: "POST", body: JSON.stringify({query})})).json();
     if (r.error) { say(r.error, true); return; }
     rows = r.issues; jobs = r.jobs;
-    if (!rows.length) $("rows").innerHTML = `<tr><td class="empty" colspan="6">No tickets match this query.</td></tr>`;
+    if (!rows.length) $("rows").innerHTML = `<tr><td class="empty" colspan="7">No tickets match this query.</td></tr>`;
     render();
     say(`${rows.length} ticket(s)${r.truncated ? ` (first ${rows.length} only)` : ""}  ·  JQL: ${r.jql}`
         + (r.missing.length ? `  ·  not found: ${r.missing.join(", ")}` : ""));
@@ -736,6 +1057,12 @@ async function triage(keys) {
   const r = await (await fetch("/api/triage", {method: "POST", body: JSON.stringify({keys})})).json();
   if (r.error) return say(r.error, true);
   jobs = r.jobs; refreshTriage(); startPoll();
+}
+async function postJira(jobId, btn) {
+  btn.disabled = true; btn.textContent = "Posting…";
+  const r = await (await fetch("/api/comment", {method: "POST", body: JSON.stringify({job_id: jobId})})).json();
+  if (r.error) { say("Post to Jira failed: " + r.error, true); btn.disabled = false; btn.textContent = "Post RCA to Jira"; return; }
+  jobs = await (await fetch("/api/status")).json(); refreshTriage();
 }
 function startPoll() {
   if (poll) return;
@@ -758,16 +1085,32 @@ REPORT_PAGE = r"""<!doctype html>
   button { font:inherit; padding:7px 14px; border-radius:4px; border:1px solid #0c66e4; background:#0c66e4; color:#fff; cursor:pointer; }
   textarea { width:100%; height:72vh; margin-top:10px; font:13px ui-monospace, Consolas, monospace; padding:10px; box-sizing:border-box; }
   details { margin-top:14px; } pre { white-space:pre-wrap; background:#f7f8f9; padding:12px; }
+  button.ghost { background:#fff; color:#0c66e4; margin-left:8px; }
+  button:disabled { opacity:.6; cursor:default; }
+  #posted { margin-left:12px; color:#1f845a; font-weight:600; text-decoration:none; }
+  #err { margin-left:12px; color:#c9372c; }
 </style>
 <h2><a href="__URL__" target="_blank">__KEY__</a> &middot; Bug triage</h2>
 <div class="sub">__SUMMARY__ &middot; finished __WHEN__</div>
 <button id="copy">Copy report</button>
+<button id="post" class="ghost" data-job="__JOBID__" data-posted="__COMMENTURL__" title="Adds the RCA summary to the ticket; the detailed analysis stays on this page">Post RCA to Jira</button>
+<a id="posted" target="_blank" hidden>&#10003; RCA posted to Jira &#8599;</a>
+<span id="err"></span>
 <textarea id="out" readonly>__REPORT__</textarea>
 <details><summary>Jira ticket as sent to the agents</summary><pre>__TICKET__</pre></details>
 <script>
+const post = document.getElementById("post"), posted = document.getElementById("posted"), err = document.getElementById("err");
+function showPosted(url) { post.hidden = true; posted.href = url; posted.hidden = false; }
+if (post.dataset.posted) showPosted(post.dataset.posted);
 document.getElementById("copy").onclick = async e => {
   await navigator.clipboard.writeText(document.getElementById("out").value);
   e.target.textContent = "Copied"; setTimeout(() => e.target.textContent = "Copy report", 1200);
+};
+post.onclick = async () => {
+  post.disabled = true; post.textContent = "Posting…"; err.textContent = "";
+  const r = await (await fetch("/api/comment", {method: "POST", body: JSON.stringify({job_id: post.dataset.job})})).json();
+  if (r.error) { err.textContent = r.error; post.disabled = false; post.textContent = "Post RCA to Jira"; return; }
+  showPosted(r.comment_url);
 };
 </script>
 """
@@ -789,6 +1132,18 @@ class TriageHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             return self._send(200, PAGE, "text/html; charset=utf-8")
+        if self.path == "/rca-data.csv":
+            if not os.path.exists(RCA_CSV):
+                return self._send(404, "<p>No RCA data yet: triage a bug first.</p>", "text/html; charset=utf-8")
+            with CSV_LOCK, open(RCA_CSV, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="rca_data.csv"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path == "/api/status":
             return self._send(200, self._all_jobs())
         if self.path.startswith("/report/"):
@@ -798,7 +1153,9 @@ class TriageHandler(BaseHTTPRequestHandler):
                                   "text/html; charset=utf-8")
             info = ISSUES.get(job["key"], {})
             page = REPORT_PAGE
-            for name, value in (("__KEY__", job["key"]), ("__URL__", info.get("url", "#")),
+            for name, value in (("__JOBID__", self.path.rsplit("/", 1)[-1]),
+                                ("__COMMENTURL__", job.get("comment_url") or ""),
+                                ("__KEY__", job["key"]), ("__URL__", info.get("url", "#")),
                                 ("__SUMMARY__", info.get("summary", "")),
                                 ("__WHEN__", time.strftime("%d %b %Y %H:%M", time.localtime(job["finished"]))),
                                 ("__TICKET__", job["bug_report"]), ("__REPORT__", job["report"])):
@@ -827,7 +1184,7 @@ class TriageHandler(BaseHTTPRequestHandler):
             rows = [to_row(i, base_url) for i in issues]
             with STATE_LOCK:
                 for issue, row in zip(issues, rows):
-                    ISSUES[row["key"]] = {"summary": row["summary"], "url": row["url"],
+                    ISSUES[row["key"]] = {"summary": row["summary"], "url": row["url"], "priority": row["priority"],
                                           "bug_report": format_bug_report(row["key"], issue["fields"])}
             found = {r["key"] for r in rows}
             return self._send(200, {"jql": jql, "issues": rows, "truncated": truncated,
@@ -850,6 +1207,27 @@ class TriageHandler(BaseHTTPRequestHandler):
                     LATEST[key] = job_id
                     TRIAGE_QUEUE.put(job_id)
             return self._send(202, {"jobs": self._all_jobs()})
+
+        if self.path == "/api/comment":
+            job_id = str(body.get("job_id", ""))
+            with STATE_LOCK:
+                job = JOBS.get(job_id)
+                if not job or job["status"] != "done":
+                    return self._send(400, {"error": "This triage is not finished (or the server was restarted)"})
+                if job.get("comment_url"):
+                    return self._send(200, {"comment_url": job["comment_url"]})   # never post twice
+                if job.get("posting"):
+                    return self._send(409, {"error": "Already posting this RCA to Jira"})
+                job["posting"] = True
+            try:
+                job["comment_url"] = post_jira_comment(job["key"], build_comment(job))   # summary only
+                return self._send(200, {"comment_url": job["comment_url"]})
+            except ValueError as e:
+                return self._send(200, {"error": str(e)})
+            except requests.RequestException as e:
+                return self._send(200, {"error": f"Jira request failed: {e}"})
+            finally:
+                job["posting"] = False
 
         self._send(404, {"error": "Not found"})
 

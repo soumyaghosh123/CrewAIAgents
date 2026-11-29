@@ -194,6 +194,19 @@ edit box ──► to_jql() ──► search_jira() ──► Jira /rest/api/2/s
 - **Table**, styled like Jira's list view: checkbox, Work (bug icon, key linking to Jira, summary), Assignee, Reporter, priority icon, and a **Bug triage** column. Keys of resolved tickets are crossed out.
 - **Triage:** click **Run triage** on a row, or tick rows and click **Triage selected (n)**. The cell moves from *Queued* to *Running 1m 05s* to **View triage ↗**. Use ↻ to run it again, or **Retry** if it failed (hover to see the error).
 - **Report page:** opens in a new tab with **Copy report** and, underneath, the Jira ticket exactly as the agents received it.
+- **Post RCA to Jira:** a button in the table and on the report page adds **the RCA summary** to the ticket as a comment: a short table with the one-line summary, root cause category, suspected location, layer, testing gap, severity/priority, confidence, next step and blast radius. The **detailed RCA stays on the report page** (the View triage link), along with the triage verdict and test strategy. It posts once per triage; afterwards the button becomes **✓ In Jira**, linking to the comment. Nothing is posted automatically. Your Jira account needs permission to comment on the ticket.
+- **RCA classification (test_07 only):** a 4th step, run by the Root Cause Investigator, turns the analysis into one data point per bug using a **fixed list of values** (enforced by the `RCAClassification` Pydantic model), so results can be counted later:
+
+  | Field | Allowed values |
+  |---|---|
+  | Root cause category | Code defect · Requirement gap · Design flaw · Configuration / Environment · Data issue · Third-party / Integration · Infrastructure / Deployment · Undetermined |
+  | Contributing factors (several) | The categories above, plus Testing gap · Code review gap · Process / Communication gap |
+  | Introduced in | Requirements · Design · Development · Deployment / Release · Operations · Unknown |
+  | Layer | Frontend · Backend / API · Database · Infrastructure · Third-party · Unknown |
+  | Testing gap / Should have been caught at | Yes or No / Unit · API / Integration · E2E / UI · Manual / Exploratory · Not applicable |
+  | Also (free text) | One-line summary, sub-category, suspected location, next step, blast radius, component, severity, priority, confidence (High/Medium/Low), root cause confirmed (Yes/No) |
+
+  The table shows the category as a coloured **Root cause** chip. Each result is saved to `results/rca_data.csv`, one row per bug (re-running a triage replaces that bug's row). Use **Download RCA data (CSV)** to get it for Excel or a dashboard. Close the file in Excel before triaging, or the row can't be saved.
 - Jira is called once per search, using its newer `/rest/api/2/search/jql` endpoint (Atlassian retired the old `/search`). A triage reuses the bug text saved during the search instead of calling Jira again.
 - Reports are kept in memory: restarting the server clears them and their links stop working. One crew runs at a time, so each ticket takes a few minutes.
 
